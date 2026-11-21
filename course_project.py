@@ -40,6 +40,16 @@ filter_type = "outlines"
 
 processing_times_rolling_avg = []
 
+PANORAMA_INTERVAL_SECONDS = 1.0
+PANORAMA_MAX_FRAMES = 40
+
+panorama_frames = []
+panorama_capture_active = False
+panorama_stitching = False
+panorama_finished = False
+last_panorama_capture = 0.0
+panorama_lock = threading.Lock()
+
 
 def update_frame(cap):
     global img
@@ -435,6 +445,8 @@ def handle_process_frame(img, prev_img, prev_filtered, filter_type):
 
 def continuous_filter_frame(stop_event):
     global filter_type, tool_type, img, output_img
+    global panorama_capture_active, panorama_stitching, panorama_finished
+    global last_panorama_capture
 
     prev_local_frame = None
     new_frame_available = False
@@ -471,6 +483,50 @@ def continuous_filter_frame(stop_event):
 
 
         if new_frame_available:
+            if filter_type == "panorama":
+                workers = [worker for worker in workers if worker.is_alive()]
+
+                # Let any already-running filter workers finish before publishing panoramas.
+                if workers:
+                    new_frame_available = False
+                    continue
+
+                with panorama_lock:
+                    now = time.monotonic()
+                    capture_due = (
+                        now - last_panorama_capture >= PANORAMA_INTERVAL_SECONDS
+                    )
+
+                    if panorama_capture_active and capture_due:
+                        if len(panorama_frames) >= PANORAMA_MAX_FRAMES:
+                            panorama_capture_active = False
+                            print(
+                                f"Panorama frame limit reached "
+                                f"({PANORAMA_MAX_FRAMES}); click Finish Panorama."
+                            )
+                        else:
+                            panorama_frames.append(local_frame.copy())
+                            last_panorama_capture = now
+                            print(
+                                f"Captured panorama frame "
+                                f"{len(panorama_frames)}/{PANORAMA_MAX_FRAMES}"
+                            )
+
+                    show_camera_preview = (
+                        not panorama_stitching and not panorama_finished
+                    )
+
+                if show_camera_preview:
+                    with output_frame_lock:
+                        output_img = (
+                            local_frame.copy(),
+                            time.time(),
+                            ("panorama", local_frame.copy(), None),
+                        )
+
+                new_frame_available = False
+                continue
+
             # Count how many workers are available
             alive_workers = []
 
@@ -497,6 +553,34 @@ def continuous_filter_frame(stop_event):
 
                     time.sleep(wait_time)
 
+
+def stitch_panorama_frames(frames):
+    global output_img, panorama_stitching, panorama_finished
+
+    try:
+        stitcher = cv2.Stitcher_create(cv2.Stitcher_PANORAMA)
+        status, panorama = stitcher.stitch(frames)
+
+        if status != cv2.Stitcher_OK or panorama is None:
+            print(f"Panorama stitch failed (OpenCV status {status}).")
+            return
+
+        with panorama_lock:
+            panorama_finished = True
+
+        with output_frame_lock:
+            output_img = (
+                panorama,
+                time.time(),
+                ("panorama", panorama, None),
+            )
+
+        print(f"Panorama complete using {len(frames)} captured frames.")
+    except cv2.error as exc:
+        print(f"Panorama stitch failed: {exc}")
+    finally:
+        with panorama_lock:
+            panorama_stitching = False
 
 
 ### Frame Displaying ###
@@ -528,32 +612,53 @@ def continuous_display_frame(stop_event):
     waiting_text_surface = font.render("Waiting on Camera...", True, (255, 255, 255))
     waiting_text_rect = waiting_text_surface.get_rect(center=(1280 // 2, 960 // 2))
 
+    button_size = (180, 32)
+    button_normal = (46, 204, 113)
+    button_hover = (39, 174, 96)
+
     # Buttons for the interaction panel
     interaction_panel_buttons = {
-        "None": Button("None", (10, 10), (170, 30), (46, 204, 113), (39, 174, 96), interaction_panel_button, ("None",)),
-        "Outlines": Button("Outlines", (190, 10), (170, 30), (46, 204, 113), (39, 174, 96), interaction_panel_button, ("outlines",)),
-        "Orientations": Button("Orientations", (10, 50), (170, 30), (46, 204, 113), (39, 174, 96), interaction_panel_button, ("orientations",)),
-        "Hough": Button("Hough Lines", (190, 50), (170, 30), (46, 204, 113), (39, 174, 96), interaction_panel_button, ("hough",)),
-        "Pixel Movement": Button("Movement", (10, 90), (170, 30), (46, 204, 113), (39, 174, 96), interaction_panel_button, ("movement",)),
+        "None": Button("None", (16, 36), button_size, button_normal, button_hover,
+                    interaction_panel_button, ("None",)),
+        "Outlines": Button("Outlines", (204, 36), button_size, button_normal, button_hover,
+                        interaction_panel_button, ("outlines",)),
+        "Orientations": Button("Orientations", (16, 76), button_size, button_normal, button_hover,
+                            interaction_panel_button, ("orientations",)),
+        "Hough": Button("Hough Lines", (204, 76), button_size, button_normal, button_hover,
+                        interaction_panel_button, ("hough",)),
+        "Pixel Movement": Button("Movement", (16, 116), button_size, button_normal, button_hover,
+                                interaction_panel_button, ("movement",)),
 
-        "Gaussian Level": Slider(10, 170, 300, 0, 10, 0, "Gaussian Processing Level", handle_slider, callback_args=("process level")),
-        
-        "Threshold Low": Slider(10, 220, 300, 0, 255, 50, "Threshold Low Bound", handle_slider, callback_args=("threshold low")),
-        "Threshold High": Slider(10, 270, 300, 0, 255, 150, "Threshold High Bound", handle_slider, callback_args=("threshold high")),
+        "Panorama": Button("Panorama", (16, 182), button_size, button_normal, button_hover,
+                        interaction_panel_button, ("panorama",)),
+        "Finish Panorama": Button("Finish Panorama", (204, 182), button_size,
+                                button_normal, button_hover,
+                                interaction_panel_button, ("finish_panorama",)),
 
-        "Angle Tolerance": Slider(10, 320, 300, 0, 255, hough_angle_tolerance, "Angle Tolerance", handle_slider, callback_args=("angle tolerance")),
-        "Vote Threshold": Slider(10, 370, 300, 0, 500, hough_vote_threshold, "Vote Threshold", handle_slider, callback_args=("vote threshold")),
-
-        "Movement Threshold": Slider(10, 220, 300, 0, 100, movement_threshold, "Movement Threshold", handle_slider, callback_args=("movement threshold")),
+        "Gaussian Level": Slider(20, 294, 360, 0, 10, 0, "Gaussian Processing Level",
+                                handle_slider, callback_args="process level"),
+        "Threshold Low": Slider(20, 354, 360, 0, 255, 50, "Threshold Low Bound",
+                                handle_slider, callback_args="threshold low"),
+        "Threshold High": Slider(20, 414, 360, 0, 255, 150, "Threshold High Bound",
+                                handle_slider, callback_args="threshold high"),
+        "Angle Tolerance": Slider(20, 474, 360, 0, 255, hough_angle_tolerance,
+                                "Angle Tolerance", handle_slider,
+                                callback_args="angle tolerance"),
+        "Vote Threshold": Slider(20, 534, 360, 0, 500, hough_vote_threshold,
+                                "Vote Threshold", handle_slider,
+                                callback_args="vote threshold"),
+        "Movement Threshold": Slider(20, 354, 360, 0, 100, movement_threshold,
+                                    "Movement Threshold", handle_slider,
+                                    callback_args="movement threshold"),
     }
 
     interaction_sub_panel_groups = {
-        "default": ["None", "Outlines", "Orientations", "Gaussian Level", "Hough", "Pixel Movement"],
+        "default": ["None", "Outlines", "Orientations", "Hough", "Pixel Movement"],
+        "panorama_buttons": ["Panorama", "Finish Panorama"],
         "outlines": ["Threshold Low", "Threshold High"],
         "orientations": ["Threshold Low", "Threshold High"],
         "hough": ["Threshold Low", "Threshold High", "Angle Tolerance", "Vote Threshold"],
         "movement": ["Movement Threshold"],
-
     }
 
 
@@ -570,8 +675,14 @@ def continuous_display_frame(stop_event):
             elif event.type == pygame.WINDOWCLOSE:
                 stop_event.set()
 
-            for btn in interaction_panel_buttons:
-                interaction_panel_buttons[btn].handle_event(event)
+            visible_controls = (
+                interaction_sub_panel_groups["default"]
+                + interaction_sub_panel_groups["panorama_buttons"]
+                + ["Gaussian Level"]
+                + interaction_sub_panel_groups.get(filter_type, [])
+            )
+            for name in visible_controls:
+                interaction_panel_buttons[name].handle_event(event)
 
         # Interaction panel (if it returns true, it experienced a close event)
         interaction_panel(panel_window, interaction_panel_renderer, interaction_panel_buttons, interaction_sub_panel_groups)
@@ -632,31 +743,82 @@ def continuous_display_frame(stop_event):
 
 
 ### Interactions ###
+def draw_panel_heading(renderer, text, position, font):
+    surface = font.render(text, True, (235, 238, 245))
+    texture = Texture.from_surface(renderer, surface)
+    texture.draw(dstrect=surface.get_rect(topleft=position))
+
+
 def interaction_panel(screen, screen_renderer, buttons, sub_panel_groups):
-    global filter_type
-    
-    # Create a font
-    font = pygame.font.SysFont("Monospace", 10)
-
-    # Grab the size of the panel
-    width, height = screen.size
-
-    # Add a background colour
-    screen_renderer.draw_color = (100, 100, 100, 255)
+    screen_renderer.draw_color = (28, 32, 42, 255)
     screen_renderer.clear()
 
-    # Always draw the buttons in the default panel group
-    for btn in sub_panel_groups["default"]:
-        buttons[btn].draw(screen_renderer)
+    heading_font = pygame.font.SysFont("Monospace", 16)
+    draw_panel_heading(screen_renderer, "FILTERS", (16, 10), heading_font)
 
-    # Draw the buttons in the sub panel group as well
-    for btn in sub_panel_groups.get(filter_type, []):
-        buttons[btn].draw(screen_renderer)
+    for name in sub_panel_groups["default"]:
+        buttons[name].draw(screen_renderer)
+
+    draw_panel_heading(screen_renderer, "PANORAMA", (16, 156), heading_font)
+    for name in sub_panel_groups["panorama_buttons"]:
+        buttons[name].draw(screen_renderer)
+
+    screen_renderer.draw_color = (70, 78, 90, 255)
+    screen_renderer.fill_rect(pygame.Rect(16, 224, 368, 1))
+    draw_panel_heading(screen_renderer, "PROCESSING SETTINGS", (16, 234), heading_font)
+
+    sliders = ["Gaussian Level"] + sub_panel_groups.get(filter_type, [])
+    for row, name in enumerate(sliders):
+        buttons[name].update_slider_loc(20, 294 + row * 60)
+        buttons[name].draw(screen_renderer)
 
     screen_renderer.present()
 
 def interaction_panel_button(button_name):
     global filter_type, processing_times_rolling_avg
+    global panorama_capture_active, panorama_stitching, panorama_finished
+    global last_panorama_capture
+
+    if button_name == "panorama":
+        with panorama_lock:
+            if panorama_stitching:
+                print("Wait for the current panorama stitch to finish.")
+                return
+
+            panorama_frames.clear()
+            panorama_capture_active = True
+            panorama_finished = False
+            last_panorama_capture = 0.0
+
+        print("Panorama capture started. Sweep steadily, then click Finish Panorama.")
+    elif button_name == "finish_panorama":
+        with panorama_lock:
+            if panorama_stitching:
+                print("The panorama is already being stitched.")
+                return
+            if panorama_finished:
+                print("This panorama has already been stitched.")
+                return
+            if not panorama_frames:
+                print("There are no captured panorama frames to stitch.")
+                return
+
+            if len(panorama_frames) < 2:
+                print("Capture at least two panorama frames before finishing.")
+                return
+
+            panorama_capture_active = False
+            frames = [captured.copy() for captured in panorama_frames]
+            panorama_stitching = True
+            filter_type = "panorama"
+
+        threading.Thread(
+            target=stitch_panorama_frames,
+            args=(frames,),
+            daemon=True,
+        ).start()
+        print(f"Stitching {len(frames)} panorama frames...")
+        return
 
     print(f"{button_name} was just selected!")
 
