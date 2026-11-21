@@ -43,6 +43,7 @@ processing_times_rolling_avg = []
 PANORAMA_INTERVAL_SECONDS = 1.0
 PANORAMA_MAX_FRAMES = 40
 
+# Buffer timed snapshots so the full sweep can be aligned in one batch.
 panorama_frames = []
 panorama_capture_active = False
 panorama_stitching = False
@@ -497,6 +498,7 @@ def continuous_filter_frame(stop_event):
                         now - last_panorama_capture >= PANORAMA_INTERVAL_SECONDS
                     )
 
+                    # Save timed camera samples; stitching happens only on Finish.
                     if panorama_capture_active and capture_due:
                         if len(panorama_frames) >= PANORAMA_MAX_FRAMES:
                             panorama_capture_active = False
@@ -558,6 +560,7 @@ def stitch_panorama_frames(frames):
     global output_img, panorama_stitching, panorama_finished
 
     try:
+        # Register the captured views together instead of chaining pairwise warps.
         stitcher = cv2.Stitcher_create(cv2.Stitcher_PANORAMA)
         status, panorama = stitcher.stitch(frames)
 
@@ -616,7 +619,7 @@ def continuous_display_frame(stop_event):
     button_normal = (46, 204, 113)
     button_hover = (39, 174, 96)
 
-    # Buttons for the interaction panel
+    # Keep filter buttons, panorama actions, and settings in separate panel sections.
     interaction_panel_buttons = {
         "None": Button("None", (16, 36), button_size, button_normal, button_hover,
                     interaction_panel_button, ("None",)),
@@ -675,6 +678,7 @@ def continuous_display_frame(stop_event):
             elif event.type == pygame.WINDOWCLOSE:
                 stop_event.set()
 
+            # Hidden controls should not receive clicks at their old slider positions.
             visible_controls = (
                 interaction_sub_panel_groups["default"]
                 + interaction_sub_panel_groups["panorama_buttons"]
@@ -767,6 +771,7 @@ def interaction_panel(screen, screen_renderer, buttons, sub_panel_groups):
     screen_renderer.fill_rect(pygame.Rect(16, 224, 368, 1))
     draw_panel_heading(screen_renderer, "PROCESSING SETTINGS", (16, 234), heading_font)
 
+    # Stack the shared Gaussian control with only the selected filter's settings.
     sliders = ["Gaussian Level"] + sub_panel_groups.get(filter_type, [])
     for row, name in enumerate(sliders):
         buttons[name].update_slider_loc(20, 294 + row * 60)
@@ -785,6 +790,7 @@ def interaction_panel_button(button_name):
                 print("Wait for the current panorama stitch to finish.")
                 return
 
+            # Start a clean sweep; the capture loop adds frames on the timer.
             panorama_frames.clear()
             panorama_capture_active = True
             panorama_finished = False
@@ -808,6 +814,7 @@ def interaction_panel_button(button_name):
                 return
 
             panorama_capture_active = False
+            # Copy under the lock, then let the background worker stitch the snapshot.
             frames = [captured.copy() for captured in panorama_frames]
             panorama_stitching = True
             filter_type = "panorama"
