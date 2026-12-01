@@ -10,7 +10,7 @@ An interactive Python application that transforms live webcam footage using comp
 | Outlines | Uses Canny edge detection to produce a sketch-like representation of the scene. |
 | Orientations | Uses Sobel gradients and HSV colour mapping to visualize local gradient directions. |
 | Hough Lines | Detects straight-line segments in recently changed regions and overlays them in green. A custom geometric duplicate removal algorithm reduces redundant detections. |
-| Movement | Highlights temporal intensity changes using frame differencing and morphological operations. |
+| Movement | Highlights intensity changes using frame differencing. |
 | Panorama | Captures overlapping camera frames and stitches them into a panoramic image. |
 
 The application also supports adjustable Gaussian pyramid levels, Canny thresholds, Hough orientation tolerance and voting thresholds, and concurrent frame processing.
