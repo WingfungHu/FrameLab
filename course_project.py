@@ -11,6 +11,12 @@ import threading
 
 from pygame_custom_classes import *
 
+from pathlib import Path
+
+# OS will be used to retrieve how many cores are available
+# This will help determine how many cores to allocate to each task
+import os
+
 # Create a lock to synchronize frame access between threads
 frame_lock = threading.Lock()
 output_frame_lock = threading.Lock()
@@ -43,6 +49,9 @@ processing_times_rolling_avg = []
 PANORAMA_INTERVAL_SECONDS = 1.0
 PANORAMA_MAX_FRAMES = 40
 
+# Define where to store the candidate images for the matching tool
+candidate_images = None
+
 # Buffer timed snapshots so the full sweep can be aligned in one batch.
 panorama_frames = []
 panorama_capture_active = False
@@ -52,15 +61,45 @@ last_panorama_capture = 0.0
 panorama_lock = threading.Lock()
 
 
+# Define how many threads are available
+total_system_threads = os.cpu_count()
+
 def update_frame(cap):
     global img
 
     ret, frame = cap.read()
 
+    # Error handling
+    if not ret or frame is None:
+        return
+
     with frame_lock:
         img = frame.copy()
 
 ### Helper Functions ###
+def load_image_candidates(path_name):
+    folder_path = Path(path_name)
+
+    # Error Checking
+    if not folder_path.exists() or not folder_path.is_dir():
+        print(f"Warning: candidate folder not found: {folder_path}")
+        return {}
+
+    # Set up a dictionary to hold the candidates
+    candidates = {}
+
+    # Loop through everything in the folder
+    for file_path in sorted(folder_path.iterdir()):
+        # Check that the file is in fact a file (and not a directory)
+        if file_path.is_file() and file_path.suffix.lower() == ".png":
+            # Read in the image
+            img = cv2.imread(str(file_path), cv2.IMREAD_COLOR)
+            candidates[file_path.stem] = img
+
+    return candidates
+
+
+
 def get_colour_from_gradient(magnitude, orientation):
     # Make use of the HSV spectrum to convert the magnitude and orientation into a colour
     # We can use the colour to directly map to the hue, very similar to placing the angle on a colour wheel
@@ -221,6 +260,241 @@ def get_frame_diff(frame_1, frame_2, threshold):
 
     return cleaned
 
+def order_quads_points(pts):
+    # Helper function for ordering a set of points into a 
+    # top-left, top-right, bottom-left, and bottom-right array
+    pts = np.asarray(pts, dtype=np.float32).reshape(4, 2)
+    ordered = np.zeros((4, 2), dtype=np.float32)
+
+    s = pts.sum(axis=1)
+    ordered[0] = pts[np.argmin(s)]  # top-left
+    ordered[2] = pts[np.argmax(s)]  # bottom-right
+
+    diff = np.diff(pts, axis=1).reshape(-1)
+    ordered[1] = pts[np.argmin(diff)]  # top-right
+    ordered[3] = pts[np.argmax(diff)]  # bottom-left
+
+    return ordered
+
+def get_img_contours(img):
+    # Convert the image to its gray and blurred counterparts
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+
+    # Detect edges and connect dotted lines on the edges to ensure the page stays as 1 structure 
+    edges = cv2.Canny(blurred, 75, 200)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=1)
+
+    # Find the enclosed, continuous, outer contours within the image
+    contours, hierarchy = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    return contours, hierarchy
+
+def find_page_within_image(img, min_area_ratio):
+    h, w = img.shape[:2]
+    img_area = float(h * w)
+
+    # Get a list of all of the contours within the image
+    contours, hierarchy = get_img_contours(img)
+
+    # Verify there was at least 1 contour found
+    if not contours:
+        return None
+
+    # Sort the contours by their area
+    contours_sorted = sorted(contours, key = cv2.contourArea, reverse = True)
+
+    for contour in contours_sorted:
+        # Calculate the area for the countour
+        area = cv2.contourArea(contour)
+
+        # If the area of the contour if less than the required value, stop
+        # Remember, these are sorted by area
+        # If this one is less than the required ratio, everything following will be
+        if area < img_area * min_area_ratio:
+            break
+
+        # Compute the perimeter of the enclosed contour
+        perimeter = cv2.arcLength(contour, True)
+
+        # Attempt to simplify the polygon using different epsilon
+        for eps_scale in (0.02, 0.04, 0.06):
+            # Attempt to simplify the polygon, 
+            # this will return a number of points (vertices) of the polygon
+            approx = cv2.approxPolyDP(contour, eps_scale * perimeter, True)
+
+            # If the number of vertices is 4, and the contour is convex, we have our page
+            if len(approx) == 4 and cv2.isContourConvex(approx):
+                return order_quads_points(approx)
+
+def estimate_page_aspect_ratio(page, img_shape):
+    img_h, img_w = img_shape[:2]
+
+    # Use the image width as the focal length
+    focal_length = float(img_w)
+
+    # Get the principal x and y
+    principal_x = img_w / 2
+    principal_y = img_h / 2
+
+    # Define the intrinsic matrix. 
+    # Assume square pixels and centred principal point
+    camera_matrix = np.array(
+        [
+            [focal_length, 0.0, principal_x],
+            [0.0, focal_length, principal_y],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+
+    camera_inv = np.linalg.inv(camera_matrix)
+
+    # Define the top-left, top-right, bottom-left, bottom-right
+    tl, tr, br, bl = [np.asarray(pt, dtype=np.float64) for pt in page]
+
+    # Homogeneous lines (l = p1 x p2) for opposite edge pairs
+    top_line = np.cross(np.append(tl, 1.0), np.append(tr, 1.0))
+    bottom_line = np.cross(np.append(bl, 1.0), np.append(br, 1.0))
+    left_line = np.cross(np.append(tl, 1.0), np.append(bl, 1.0))
+    right_line = np.cross(np.append(tr, 1.0), np.append(br, 1.0))
+
+    # Vanishing points where opposite edge pairs intersect in homogeneous coordinates
+    vp_horizontal = np.cross(top_line, bottom_line)
+    vp_vertical = np.cross(left_line, right_line)
+
+    # Verify that neither of our vanishing points are at infinity
+    if abs(vp_horizontal[2]) < 1e-9 or abs(vp_vertical[2]) < 1e-9:
+        return None
+
+    # Normalize the vanishing points
+    vp_h_norm = np.append(vp_horizontal[:2] / vp_horizontal[2], 1.0)
+    vp_v_norm = np.append(vp_vertical[:2] / vp_vertical[2], 1.0)
+
+    # Back-project vanishing points into camera ray directions
+    ray_h = camera_inv @ vp_h_norm
+    ray_v = camera_inv @ vp_v_norm
+
+    # Compute homography H_rect that maps a unit square [0,1]^2, with the following,
+    # tl=(0,0), tr=(1,0), br=(1,1), bl=(0,1)
+    unit_square = np.array(
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        dtype=np.float32,
+    )
+    # Define the quad for the source, and find the homography
+    src_quad = np.asarray(page, dtype=np.float32).reshape(4, 2)
+    homography_u2q = cv2.getPerspectiveTransform(unit_square, src_quad)
+
+    # Under affine rectification up to scale, column 1 and column 2 of
+    # K_inv @ H_rect correspond to the unnormalized basis vectors along width and height.
+    metric_basis = camera_inv @ homography_u2q
+    col_x = metric_basis[:, 0]
+    col_y = metric_basis[:, 1]
+
+    # When angles are near 90 deg in 3D, the ratio of norms of the 
+    # basis vectors approximates true physical width / height
+    norm_x = np.linalg.norm(col_x)
+    norm_y = np.linalg.norm(col_y)
+
+    # Validate that vanishing points are valid
+    if norm_y < 1e-9 or np.linalg.norm(ray_h) < 1e-9 or np.linalg.norm(ray_v) < 1e-9:
+        return None
+
+    # Define the aspect ratio, and clamp it between 0.2 and 5
+    aspect_ratio = float(norm_x / norm_y)
+    return max(0.2, min(5.0, aspect_ratio))
+
+
+def score_image_match(img, candidate):
+    # Convert both images to gray
+    img_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    candidate_gray = cv2.cvtColor(candidate, cv2.COLOR_BGR2GRAY)
+
+    # Blur the 2 images and get their edges
+    img_edges = cv2.Canny(cv2.GaussianBlur(img_gray, (5, 5), 0), 50, 150)
+    candidate_edges = cv2.Canny(cv2.GaussianBlur(candidate_gray, (3, 3), 0), 50, 150)
+
+    # Soften/thicken edges slightly so minor tilt, wobble, or scale error still overlaps
+    soft_img_edges = cv2.GaussianBlur(img_edges.astype(np.float32), (7, 7), 0)
+
+    # Get the height and width of the image, and initiate a variable to hold the best score
+    img_h, img_w = img_edges.shape[:2]
+    best_score = 0.0
+
+    # Define what scales to loop over using
+    scales = [i / 100 for i in range(35, 175, 15)]
+
+    for scale in scales:
+        # Define what the candidate edge needs to be scaled to on each axis
+        scaled_w = max(16, round(candidate_edges.shape[1] * scale))
+        scaled_h = max(16, round(candidate_edges.shape[0] * scale))
+
+        # Template matching needs the template to be smaller than the image
+        if scaled_w >= img_w or scaled_h >= img_h:
+            continue
+
+        # Resize the candidate edge
+        scaled_candidate_edges = cv2.resize(
+            candidate_edges,
+            (scaled_w, scaled_h),
+            interpolation=cv2.INTER_AREA,
+        )
+
+        # Verify that we have a sufficient number of candidate edges
+        if np.count_nonzero(scaled_candidate_edges) < 25:
+            continue
+
+        # Match the template to the image
+        correlation_map = cv2.matchTemplate(
+            img_edges,
+            scaled_candidate_edges,
+            cv2.TM_CCOEFF_NORMED,
+        )
+        low_correlation, peak_correlation, lowest_match, peak_match = cv2.minMaxLoc(correlation_map)
+
+        if float(peak_correlation) > best_score:
+            best_score = float(peak_correlation)
+
+    # Clamp to [0.0, 1.0]
+    return max(0.0, min(1.0, best_score))
+
+def find_image_best_match(img):
+    global candidate_images
+
+    # Error handling
+    if candidate_images is None:
+        return None, False
+
+    # Read in the candidates
+    items = candidate_images.items()
+
+    # Make a list to hold the outcomes of each image
+    results = []
+
+    # Loop through each candidate and score it against the image
+    for key, candidate_img in items:
+        score = score_image_match(img, candidate_img)
+
+        # Append its score to the results list
+        results.append(
+            {
+                "key": key,
+                "score": score
+            }
+        )
+
+    # Now its time to find the best score
+    ranked = sorted(results, key=lambda item: item["score"], reverse=True)
+    best = ranked[0]
+
+    # If the best score is not above 20% certainty, then there was no good match
+    if best["score"] < 0.2:
+        return best, False
+
+    return best, True
+
+
 ### Frame Reading ###
 def continuous_read_frame(stop_event):
     # Initialize the camera (0 is usually the built-in webcam)
@@ -240,12 +514,15 @@ def filter_frame_outlines(img):
 
     return canny_edges
 
-def filter_frame_magnitude_orientation(img):
+def filter_frame_magnitude_orientation(img, use_canny_edges = True):
     # First, get the edges
-    img_outlines = filter_frame_outlines(img)
+    if use_canny_edges:
+        gradient_input = filter_frame_outlines(img)
+    else:
+        gradient_input = img
 
     # Apply Gaussian blur to reduce noise
-    blurred = cv2.GaussianBlur(img_outlines, (3, 3), 0)
+    blurred = cv2.GaussianBlur(gradient_input, (3, 3), 0)
 
     kernel_size = 3
 
@@ -255,29 +532,45 @@ def filter_frame_magnitude_orientation(img):
 
     # Calculate magnitude and orientation (angle)
     # cv2.cartToPolar returns magnitude and angle
-    magnitude, angle = cv2.cartToPolar(sobelx, sobely, angleInDegrees=True)
+    magnitude, angle = cv2.cartToPolar(
+        sobelx, 
+        sobely, 
+        angleInDegrees = True
+    )
 
     return magnitude, angle
 
-def filter_frame_hough_lines(img, img_gray, mask):
+def filter_frame_hough_lines(img, img_gray):
     global hough_angle_tolerance, threshold_low, hough_vote_threshold
 
-    # Get the mangitude and angles
-    magnitude, angle = filter_frame_magnitude_orientation(img_gray)
+    # Get the edges, the mangitude, and the angles
+    edges = filter_frame_outlines(img_gray)
+    magnitude, gradient_angle = filter_frame_magnitude_orientation(
+        img_gray,
+        use_canny_edges = False,
+    )
 
     # Define the angle in which we want to search
     target_angle = 0.0
 
-    # Define the minimum length of the line
-    min_line_length = 50 / (4**(downsample_count))
+    # Convert the line angles from [0, 360] into [0, 180]
+    line_angle = (gradient_angle - 90) % 180
+    angle_difference = np.abs(
+        (line_angle - target_angle + 90) % 180 - 90
+    )
+
+    # Define the minimum and maximum length of the line
+    scale = 2 ** downsample_count
+    min_line_length = 30 / scale
+    max_line_gap = 10 / scale
 
     # Create a binary mask for pixels matching the orientation
     magnitude_mask = magnitude > 50
-    angle_mask = np.abs(angle - target_angle - 180) <= hough_angle_tolerance
+    angle_mask = angle_difference <= hough_angle_tolerance
 
     # Combine the masks to isolate the specific oriented lines
-    oriented_edges = np.zeros_like(img_gray)
-    oriented_edges[magnitude_mask & angle_mask & (mask > 0)] = 255
+    oriented_edges = np.zeros_like(edges)
+    oriented_edges[(edges > 0) & angle_mask] = 255
 
     # Run Hough Lines on the isolated edges to extract line coordinates
     lines = cv2.HoughLinesP(
@@ -286,7 +579,7 @@ def filter_frame_hough_lines(img, img_gray, mask):
         theta = np.pi / 180, 
         threshold = hough_vote_threshold, 
         minLineLength = min_line_length, 
-        maxLineGap = 100
+        maxLineGap = max_line_gap
     )
 
     # Remove duplicates
@@ -307,26 +600,87 @@ def pixel_movement(curr_frame, prev_frame, pyr_levels = 3):
     global movement_threshold
 
     # Use cv2 to calculate the optical flow
-    movement = cv2.calcOpticalFlowFarneback(
-        prev_frame, curr_frame, None, 
-        pyr_scale = 0.5, levels = pyr_levels, winsize = 2, 
-        iterations = 3, poly_n = 5, poly_sigma = 1.2, flags = 0
+    flow = cv2.calcOpticalFlowFarneback(
+        prev_frame,
+        curr_frame,
+        None,
+        pyr_scale = 0.5,
+        levels = pyr_levels,
+        winsize = 15,
+        iterations = 3,
+        poly_n = 5,
+        poly_sigma = 1.2,
+        flags = 0,
     )
 
-    mask_x = abs(movement[..., 0]) > movement_threshold
-    mask_y = abs(movement[..., 1]) > movement_threshold
-
-    total_mask = mask_x & mask_y
-
-    filtered_movement = np.zeros_like(movement)
-
-    filtered_movement[total_mask] = movement[total_mask]
-
     # Convert the movement vectors (dx, dy) into magnitude and orientation
-    magnitude, angle = cv2.cartToPolar(filtered_movement[..., 0], filtered_movement[..., 1])
+    magnitude, angle = cv2.cartToPolar(flow[..., 0], flow[..., 1])
+    mask = magnitude > movement_threshold
 
-    return magnitude, angle, total_mask
+    return magnitude, angle, mask
 
+def flatten_document(img):
+    page = find_page_within_image(img, 0.08)
+
+    # If no page was found, return the blank image
+    if page is None:
+        return img, False
+
+    # Define our 4 corners
+    tl, tr, br, bl = page
+
+    # Compute the widths of our page
+    width_top = np.linalg.norm(tr - tl)
+    width_bottom = np.linalg.norm(br - bl)
+
+    # Compute the heights of our page
+    height_left = np.linalg.norm(bl - tl)
+    height_right = np.linalg.norm(br - tr)
+
+    # Our target width and height will be the max
+    # Minimum height and width is 1
+    measured_w = max(1.0, max(width_top, width_bottom))
+    measured_h = max(1.0, max(height_left, height_right))
+
+    # Estimate the true width and height ratio using the 90-degree corner geometry
+    estimated_ratio = estimate_page_aspect_ratio(page, img.shape)
+
+    if estimated_ratio is not None and estimated_ratio > 0:
+        width_from_height = measured_h * estimated_ratio
+        if width_from_height > measured_w:
+            target_w = max(1, round(width_from_height))
+            target_h = max(1, round(measured_h))
+        else:
+            target_w = max(1, round(measured_w))
+            target_h = max(1, round(measured_w / estimated_ratio))
+    else:
+        target_w = max(1, round(measured_w))
+        target_h = max(1, round(measured_h))
+
+    # Cap large output dimensions while preserving aspect ratio
+    scale = min(1.0, 1600.0 / max(target_w, target_h))
+    target_w = max(1, int(round(target_w * scale)))
+    target_h = max(1, int(round(target_h * scale)))
+
+    # Define a matrix which defines how to warp the image
+    dst = np.array(
+        [
+            [0.0,                 0.0                ],
+            [float(target_w - 1), 0.0                ],
+            [float(target_w - 1), float(target_h - 1)],
+            [0.0,                 float(target_h - 1)],
+        ]
+    )
+
+    # Get the perspective transform
+    src = np.asarray(page, dtype=np.float32).reshape(4, 2)
+    dst = np.asarray(dst, dtype=np.float32).reshape(4, 2)
+    matrix = cv2.getPerspectiveTransform(src, dst)
+
+    # Warp our image to that new perspective
+    warped = cv2.warpPerspective(img, matrix, (target_w, target_h))
+
+    return warped, True
 
 
 def custom_pixel_movement(curr_frame, prev_frame, pyr_levels = 3):
@@ -359,8 +713,13 @@ def handle_process_frame(img, prev_img, prev_filtered, filter_type):
 
     start_time = time.time()
 
-    gray_prev = cv2.cvtColor(prev_img, cv2.COLOR_BGR2GRAY)
-    gray_img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    gray_prev = None
+    gray_img = None
+
+    if prev_img is not None:
+        gray_prev = cv2.cvtColor(prev_img, cv2.COLOR_BGR2GRAY)
+    if img is not None:
+        gray_img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
     prev_state = None
     new_state = None
@@ -389,6 +748,7 @@ def handle_process_frame(img, prev_img, prev_filtered, filter_type):
 
         downsampled_mask = to_gaussian_level(changed_mask, downsample_count)
 
+    # Handle the filtering for each of the different filter types
     if filter_type == "outlines":
         new_img = filter_frame_outlines(downsampled_gray)
 
@@ -407,23 +767,48 @@ def handle_process_frame(img, prev_img, prev_filtered, filter_type):
         new_img = to_gaussian_level(new_img, -downsample_count)
 
     elif filter_type == "hough":
-        new_img, new_state = filter_frame_hough_lines(downsampled_img, downsampled_gray, downsampled_mask)
+        new_img, new_state = filter_frame_hough_lines(downsampled_img, downsampled_gray)
 
         # Upsample the image back to the original size
         new_img = to_gaussian_level(new_img, -downsample_count)
 
     elif filter_type == "movement":
         # Get the orientation and magnitude of the movement of pixels
-        # magnitude, orientation, mask = pixel_movement(gray_img, gray_prev, int(downsample_count))
-
-        new_img = changed_mask.copy()
+        magnitude, orientation, mask = pixel_movement(gray_img, gray_prev, int(downsample_count))
         
         # Convert the angle to a color representation for visualization
-        # movement_img = get_colour_from_gradient(magnitude, orientation) * 255
+        movement_img = get_colour_from_gradient(magnitude, orientation) * 255
 
-        # new_img = img.copy()
+        new_img = img.copy()
 
-        # new_img[mask] = movement_img[mask]
+        new_img[mask] = movement_img[mask]
+
+    elif filter_type == "image match":
+        found_page, successful = flatten_document(img)
+
+        # If not successful, draw the contours
+        if not successful:
+            contours, hierarchy = get_img_contours(img)
+            vis_contours = img.copy()
+            cv2.drawContours(vis_contours, contours, -1, (0, 255, 0), 2)
+
+            new_img = vis_contours
+        else:
+            # Score the image against the known images
+            best_match, successful_match = find_image_best_match(found_page)
+
+            text = f"{best_match["key"]} - {round(best_match["score"] * 100.0)}% Certainty"
+            text_location = (10, 20)
+            font = cv2.FONT_HERSHEY_DUPLEX
+            colour = (0, 255, 0)
+            line_type = cv2.LINE_AA
+
+            if successful_match:
+                cv2.putText(
+                    found_page, text, text_location, font, 1, colour, 2, line_type
+                )
+
+            new_img = found_page
 
     else:
         new_img = img.copy()
@@ -441,38 +826,45 @@ def handle_process_frame(img, prev_img, prev_filtered, filter_type):
     with processing_times_lock:
         processing_times_rolling_avg.append(time.time() - start_time)
 
-        if len(processing_times_rolling_avg) > 10:
+        if len(processing_times_rolling_avg) > 25:
             processing_times_rolling_avg.pop(0)
 
 def continuous_filter_frame(stop_event):
     global filter_type, tool_type, img, output_img
     global panorama_capture_active, panorama_stitching, panorama_finished
     global last_panorama_capture
+    global candidate_images
 
     prev_local_frame = None
-    new_frame_available = False
     local_frame = None
 
     prev_processed_frame = None
 
-    max_workers = 5
     workers = []
 
+    # Refresh the candidates
+    candidate_images = load_image_candidates("Image Matches")
+
     while not stop_event.is_set():
+        new_frame_available = False
+        grabbed_frame = None
+
         with frame_lock:
-            if (img is not None) and (not np.array_equal(img, prev_local_frame)):
-                # Move the current local frame to the previous local frame
-                if local_frame is not None:
-                    prev_local_frame = local_frame.copy()
-
-                # Grab a copy of the current frame to process it outside the lock
-                local_frame = img.copy()
-
-                # Note that a new frame is available
+            if (img is not None) and (local_frame is None or not np.array_equal(img, local_frame)):
+                # Grab the most recent frame
+                grabbed_frame = img.copy()
+                img = None
                 new_frame_available = True
 
-                # Clear the global img to indicate it's been processed
-                img = None
+        # If a new frame was grabbed
+        if new_frame_available:
+            # If the current local frame isnt none,
+            # Then shift the current local frame into being the previous local frame
+            if local_frame is not None:
+                prev_local_frame = local_frame
+
+            # Set the new grabbed frame as the current local frame
+            local_frame = grabbed_frame
 
 
         # Use the mutex to lock the output frame
@@ -489,8 +881,10 @@ def continuous_filter_frame(stop_event):
 
                 # Let any already-running filter workers finish before publishing panoramas.
                 if workers:
-                    new_frame_available = False
                     continue
+
+                frames_to_stitch = None
+                should_mark_limit = False
 
                 with panorama_lock:
                     now = time.monotonic()
@@ -502,10 +896,7 @@ def continuous_filter_frame(stop_event):
                     if panorama_capture_active and capture_due:
                         if len(panorama_frames) >= PANORAMA_MAX_FRAMES:
                             panorama_capture_active = False
-                            print(
-                                f"Panorama frame limit reached "
-                                f"({PANORAMA_MAX_FRAMES}); click Finish Panorama."
-                            )
+                            should_mark_limit = True
                         else:
                             panorama_frames.append(local_frame.copy())
                             last_panorama_capture = now
@@ -514,19 +905,27 @@ def continuous_filter_frame(stop_event):
                                 f"{len(panorama_frames)}/{PANORAMA_MAX_FRAMES}"
                             )
 
-                    show_camera_preview = (
-                        not panorama_stitching and not panorama_finished
+                            if len(panorama_frames) >= 2:
+                                if panorama_stitching:
+                                    panorama_pending_stitch = True
+                                else:
+                                    panorama_stitching = True
+                                    panorama_pending_stitch = False
+                                    frames_to_stitch = [f.copy() for f in panorama_frames]
+
+                if should_mark_limit:
+                    print(
+                        f"Panorama frame limit reached "
+                        f"({PANORAMA_MAX_FRAMES}); click Finish Panorama."
                     )
 
-                if show_camera_preview:
-                    with output_frame_lock:
-                        output_img = (
-                            local_frame.copy(),
-                            time.time(),
-                            ("panorama", local_frame.copy(), None),
-                        )
+                if frames_to_stitch is not None:
+                    threading.Thread(
+                        target=stitch_panorama_frames,
+                        args=(frames_to_stitch, False),
+                        daemon=True,
+                    ).start()
 
-                new_frame_available = False
                 continue
 
             # Count how many workers are available
@@ -537,10 +936,28 @@ def continuous_filter_frame(stop_event):
                     alive_workers.append(worker)
             workers = alive_workers
 
-            workers_available = max_workers - len(workers)
+            workers_available = total_system_threads - len(workers)
 
             if workers_available > 0:
-                processing_thread = threading.Thread(target=handle_process_frame, args=(local_frame, prev_local_frame, prev_processed_frame, filter_type))
+                if local_frame is not None:
+                    process_frame = local_frame.copy()
+                else:
+                    process_frame = None
+
+                if prev_local_frame is not None:
+                    process_frame_prev = prev_local_frame.copy()
+                else:
+                    process_frame_prev = None
+
+                processing_thread = threading.Thread(
+                    target = handle_process_frame, 
+                    args = (
+                        process_frame, 
+                        process_frame_prev, 
+                        prev_processed_frame, 
+                        filter_type
+                    )
+                )
                 processing_thread.start()
 
                 workers.append(processing_thread)
@@ -556,34 +973,43 @@ def continuous_filter_frame(stop_event):
                     time.sleep(wait_time)
 
 
-def stitch_panorama_frames(frames):
-    global output_img, panorama_stitching, panorama_finished
+def stitch_panorama_frames(frames, is_final=False):
+    global output_img, panorama_stitching, panorama_finished, panorama_pending_stitch
 
     try:
-        # Register the captured views together instead of chaining pairwise warps.
-        stitcher = cv2.Stitcher_create(cv2.Stitcher_PANORAMA)
-        status, panorama = stitcher.stitch(frames)
+        while frames is not None:
+            try:
+                stitcher = cv2.Stitcher_create(cv2.Stitcher_PANORAMA)
+                status, panorama = stitcher.stitch(frames)
 
-        if status != cv2.Stitcher_OK or panorama is None:
-            print(f"Panorama stitch failed (OpenCV status {status}).")
-            return
+                if status != cv2.Stitcher_OK or panorama is None:
+                    print(f"Panorama stitch failed (OpenCV status {status}).")
+                else:
+                    with output_frame_lock:
+                        output_img = (
+                            panorama,
+                            time.time(),
+                            ("panorama", panorama, None),
+                        )
+                    print(f"Panorama updated using {len(frames)} captured frames.")
+                    if is_final:
+                        with panorama_lock:
+                            panorama_finished = True
+            except cv2.error as exc:
+                print(f"Panorama stitch failed: {exc}")
 
-        with panorama_lock:
-            panorama_finished = True
-
-        with output_frame_lock:
-            output_img = (
-                panorama,
-                time.time(),
-                ("panorama", panorama, None),
-            )
-
-        print(f"Panorama complete using {len(frames)} captured frames.")
-    except cv2.error as exc:
-        print(f"Panorama stitch failed: {exc}")
+            with panorama_lock:
+                if panorama_pending_stitch and len(panorama_frames) >= 2:
+                    panorama_pending_stitch = False
+                    frames = [f.copy() for f in panorama_frames]
+                else:
+                    frames = None
+                    panorama_stitching = False
+                    break
     finally:
         with panorama_lock:
             panorama_stitching = False
+            panorama_pending_stitch = False
 
 
 ### Frame Displaying ###
@@ -600,7 +1026,7 @@ def continuous_display_frame(stop_event):
     screen_renderer = Renderer(screen)
 
     # Set up a 2nd pygame window for handling the interaction panel
-    panel_window = Window("Interaction Panel", size=(400, 500), position=(550, 200))
+    panel_window = Window("Interaction Panel", size=(400, 600), position=(550, 200))
     interaction_panel_renderer = Renderer(panel_window)
 
 
@@ -631,9 +1057,12 @@ def continuous_display_frame(stop_event):
                         interaction_panel_button, ("hough",)),
         "Pixel Movement": Button("Movement", (16, 116), button_size, button_normal, button_hover,
                                 interaction_panel_button, ("movement",)),
+        "Page Matching": Button("Page Matching", (204, 116), button_size, button_normal, button_hover,
+                                interaction_panel_button, ("image match",)),
 
         "Panorama": Button("Panorama", (16, 182), button_size, button_normal, button_hover,
                         interaction_panel_button, ("panorama",)),
+
         "Finish Panorama": Button("Finish Panorama", (204, 182), button_size,
                                 button_normal, button_hover,
                                 interaction_panel_button, ("finish_panorama",)),
@@ -656,7 +1085,7 @@ def continuous_display_frame(stop_event):
     }
 
     interaction_sub_panel_groups = {
-        "default": ["None", "Outlines", "Orientations", "Hough", "Pixel Movement"],
+        "default": ["None", "Outlines", "Orientations", "Hough", "Pixel Movement", "Page Matching"],
         "panorama_buttons": ["Panorama", "Finish Panorama"],
         "outlines": ["Threshold Low", "Threshold High"],
         "orientations": ["Threshold Low", "Threshold High"],
